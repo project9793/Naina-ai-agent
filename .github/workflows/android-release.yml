@@ -1,0 +1,127 @@
+name: Build and release APK
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Find the Android project
+        id: project
+        run: |
+          if [ -f settings.gradle.kts ] || [ -f settings.gradle ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+            echo "Project found at the repository root."
+          else
+            ZIP=$(ls *.zip 2>/dev/null | head -n 1)
+            if [ -z "$ZIP" ]; then
+              echo "No settings.gradle at the root and no zip to unpack. Upload the project files first."
+              exit 1
+            fi
+            unzip -q -o "$ZIP" -d _src
+            if [ -f _src/settings.gradle.kts ]; then
+              DIR=_src
+            elif [ -f _src/Naina/settings.gradle.kts ]; then
+              DIR=_src/Naina
+            else
+              echo "No Gradle project inside $ZIP"
+              exit 1
+            fi
+            echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+            echo "Project unpacked from $ZIP into $DIR"
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "Using the keystore from repository secrets."
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/naina.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/naina.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "No keystore secret found. Generating a temporary one so the APK installs."
+            keytool -genkeypair -v \
+              -keystore "$RUNNER_TEMP/naina.jks" \
+              -alias naina \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass naina123 -keypass naina123 \
+              -dname "CN=Naina, OU=App, O=Naina, L=Pune, ST=Maharashtra, C=IN"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/naina.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=naina123" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=naina" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=naina123" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build release APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        env:
+          NAINA_VERSION_CODE: ${{ github.run_number }}
+          NAINA_VERSION_NAME: 1.0.${{ github.run_number }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Collect the APK
+        id: apk
+        run: |
+          mkdir -p out
+          APK=$(find "${{ steps.project.outputs.dir }}/app/build/outputs/apk/release" -name "*.apk" | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "The build produced no APK."
+            exit 1
+          fi
+          NAME="Naina-1.0.${{ github.run_number }}.apk"
+          cp "$APK" "out/$NAME"
+          echo "file=$NAME" >> "$GITHUB_OUTPUT"
+          ls -lh out
+
+      - name: Upload APK as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Naina-APK
+          path: out/*.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'Latest Naina build' }}
+          body: |
+            Naina build 1.0.${{ github.run_number }} from `${{ github.sha }}`.
+
+            Download `${{ steps.apk.outputs.file }}` below and install it on an Android phone (Android 7.0 or newer).
+          files: out/*.apk
+          generate_release_notes: true
+          make_latest: true
